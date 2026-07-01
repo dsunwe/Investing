@@ -1,0 +1,6 @@
+streamlit>=1.36
+duckdb>=1.0
+pandas>=2.2
+plotly>=5.22
+openpyxl>=3.1
+
