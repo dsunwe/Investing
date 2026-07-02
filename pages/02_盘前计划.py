@@ -25,6 +25,12 @@ from trade_review.pre_market import (
     save_position_actions,
     save_risk_controls,
 )
+try:
+    from trade_review.priority import ensure_priority_schema, generate_daily_attention_markdown, get_daily_attention_board
+except Exception:
+    ensure_priority_schema = None
+    get_daily_attention_board = None
+    generate_daily_attention_markdown = None
 from trade_review.ui import get_connection, setup_page, fmt_pct, fmt_currency
 
 
@@ -261,6 +267,31 @@ def _action_save_df(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(records)
 
 
+def _priority_briefing_df(df: pd.DataFrame) -> pd.DataFrame:
+    columns = [
+        "source_name",
+        "current_tier",
+        "item_tier",
+        "item_title",
+        "summary",
+        "security_code",
+        "company_name",
+        "reliability_level",
+        "suggested_action",
+        "block_reason",
+        "filter_reason",
+        "attention_policy",
+        "mute",
+    ]
+    if df is None or df.empty:
+        return pd.DataFrame(columns=columns)
+    result = df.copy()
+    for column in columns:
+        if column not in result:
+            result[column] = None
+    return result[columns]
+
+
 setup_page("盘前计划")
 con = get_connection()
 ensure_pre_market_schema(con)
@@ -268,11 +299,60 @@ ensure_pre_market_schema(con)
 st.title("盘前计划 MVP")
 st.caption("一人私募每日交易授权书：锁定后作为盘中交易纪律依据，后续用于判断计划内/计划外、风控违规和当日策略偏离。")
 
+plan_date = st.date_input("计划日期", value=date.today(), key="premarket_plan_date")
+
+st.markdown("### 今日信息优先级提醒")
+if ensure_priority_schema is None or get_daily_attention_board is None:
+    st.info("信息优先级系统尚未启用。")
+else:
+    try:
+        ensure_priority_schema(con)
+        priority_board = get_daily_attention_board(con, plan_date)
+        metric_cols = st.columns(3)
+        metric_cols[0].metric("今日必须关注数量", len(priority_board["focus"]))
+        metric_cols[1].metric("只核验不交易数量", len(priority_board["verify_only"]))
+        metric_cols[2].metric("今日过滤数量", len(priority_board["filter"]))
+
+        with st.expander("今日必须关注", expanded=True):
+            must_watch = _priority_briefing_df(priority_board["focus"]).head(12)
+            if must_watch.empty:
+                st.info("今日没有高优先级外部信息，盘前计划应以账户风险、市场状态和已有持仓为主。")
+            else:
+                st.dataframe(must_watch, width="stretch", hide_index=True)
+
+        with st.expander("今日只核验不交易", expanded=True):
+            verify_only = _priority_briefing_df(priority_board["verify_only"]).head(12)
+            if verify_only.empty:
+                st.caption("暂无")
+            else:
+                st.warning("这些信息只能核验，不能作为直接买入依据。")
+                st.dataframe(verify_only, width="stretch", hide_index=True)
+
+        with st.expander("今日过滤 / 静音", expanded=False):
+            filtered = _priority_briefing_df(priority_board["filter"]).head(12)
+            if filtered.empty:
+                st.caption("暂无")
+            else:
+                st.warning("以下来源/信息今日默认过滤，盘中不要被其影响。")
+                st.dataframe(filtered, width="stretch", hide_index=True)
+
+        if generate_daily_attention_markdown is not None:
+            st.download_button(
+                "下载今日信息优先级提醒 Markdown",
+                data=generate_daily_attention_markdown(con, plan_date),
+                file_name=f"{plan_date.isoformat()}_daily_attention.md",
+                mime="text/markdown",
+            )
+        st.caption("信息优先级只做提醒和过滤，不会自动生成交易候选。详细维护请到「17_信息优先级」。")
+    except Exception as exc:
+        st.info("信息优先级系统尚未启用。")
+        st.caption(str(exc))
+
 top_cols = st.columns([1, 1, 1, 1])
 with top_cols[0]:
     account_id = st.text_input("账户", value="default")
 with top_cols[1]:
-    plan_date = st.date_input("计划日期", value=date.today())
+    st.metric("计划日期", plan_date.isoformat())
 with top_cols[2]:
     reload_clicked = st.button("加载当前日期已有计划")
 
