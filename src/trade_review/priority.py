@@ -3010,7 +3010,7 @@ def get_daily_attention_board(con, board_date: date | str | None = None) -> dict
             }
         )
     if source_records:
-        source_df = _ensure_columns(pd.DataFrame(source_records), list(items.columns) + extra_columns)
+        source_df = _ensure_columns(pd.DataFrame(source_records), list(dict.fromkeys(items.columns)))
         items = pd.concat([items, source_df], ignore_index=True, sort=False)
     if items.empty:
         empty = pd.DataFrame(columns=list(items.columns) + ["filter_reason", "attention_reason"])
@@ -3023,6 +3023,11 @@ def get_daily_attention_board(con, board_date: date | str | None = None) -> dict
     blocked = items["blocked_for_trading"].fillna(False).astype(bool)
     is_noise = items["is_noise"].fillna(False).astype(bool)
     low_reliability_rumor = items["is_rumor"].fillna(False).astype(bool) & items["reliability_level"].fillna("unknown").isin(["D", "E", "unknown"])
+    verify_candidate = (
+        low_reliability_rumor
+        | blocked
+        | items["suggested_action"].fillna("").eq("verify")
+    )
     policy = items["attention_policy"].fillna("normal")
     visibility = items["premarket_visibility"].fillna("only_high_priority")
 
@@ -3030,13 +3035,9 @@ def get_daily_attention_board(con, board_date: date | str | None = None) -> dict
         source_muted
         | is_noise
         | (source_tier.isin(["npc", "bad"]) & policy.isin(["filter", "mute"]))
-        | (item_tier.isin(["npc", "bad"]) & ~selected_for_premarket)
+        | (item_tier.isin(["npc", "bad"]) & ~selected_for_premarket & ~verify_candidate)
     )
-    verify_mask = (
-        low_reliability_rumor
-        | blocked
-        | items["suggested_action"].fillna("").eq("verify")
-    ) & ~filter_mask
+    verify_mask = verify_candidate & ~filter_mask
     focus_mask = (
         (
             item_tier.isin(["hang", "top"])
