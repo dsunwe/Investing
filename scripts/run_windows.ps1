@@ -1,14 +1,18 @@
 $ErrorActionPreference = "Stop"
 
-$RootDir = Split-Path -Parent $PSScriptRoot
-Set-Location $RootDir
+Set-Location (Resolve-Path (Join-Path $PSScriptRoot ".."))
 
-if (-not (Test-Path ".venv")) {
+$VenvPath = Join-Path $PWD ".venv"
+$ActivateScript = Join-Path $PWD ".venv\Scripts\Activate.ps1"
+
+if (-not (Test-Path $VenvPath)) {
     Write-Error ".venv not found. Run .\scripts\setup_windows.ps1 first."
 }
 
+& $ActivateScript
+
 if (-not $env:TRADE_REVIEW_DB_PATH) {
-    $env:TRADE_REVIEW_DB_PATH = Join-Path $RootDir "data\db\trade_review.duckdb"
+    $env:TRADE_REVIEW_DB_PATH = Join-Path $PWD "data\db\trade_review.duckdb"
 }
 
-& ".\.venv\Scripts\python.exe" -m streamlit run app.py
+python -m streamlit run app.py

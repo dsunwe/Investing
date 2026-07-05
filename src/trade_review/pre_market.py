@@ -2359,8 +2359,8 @@ def create_or_update_plan(con, plan_data: dict) -> str:
         personal_score = personal_result["score"]
     else:
         personal_result = _personal_result_from_score(personal_score)
-    risk_level = _text(plan_data.get("risk_level")) or infer_risk_level(market_score)
     recommendation = recommend_go_no_go(market_score, personal_score, nav.get("current_drawdown"))
+    risk_level = _text(plan_data.get("risk_level")) or infer_risk_level(market_score)
 
     values = {
         "status": "draft",

@@ -31,6 +31,7 @@ class ProjectStructureTests(unittest.TestCase):
             "trade_review.reconciliation",
             "trade_review.research",
             "trade_review.reports",
+            "trade_review.risk_control",
             "trade_review.sample_data",
             "trade_review.schema",
             "trade_review.standardize",

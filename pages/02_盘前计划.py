@@ -6,31 +6,40 @@ from datetime import date
 from typing import Any
 
 from trade_review.pre_market import (
-    compute_personal_state_score,
     create_or_update_plan,
     ensure_pre_market_schema,
     generate_pre_market_markdown,
     get_latest_holdings,
     get_latest_nav_snapshot,
-    infer_risk_level,
     load_daily_risk_control,
-    load_personal_state_checkin,
     load_plan_by_date,
     load_position_action_plans,
     load_pre_trade_candidates,
     lock_plan,
-    recommend_go_no_go,
     save_candidates,
-    save_personal_checkin,
     save_position_actions,
     save_risk_controls,
 )
+from trade_review.risk_control import (
+    MARKET_GEAR_LABELS,
+    PERSONAL_SCORE_OPTIONS,
+    calculate_final_risk_gear,
+    calculate_personal_risk_score,
+    ensure_risk_control_schema,
+    get_daily_personal_risk_checkin,
+    get_risk_control_for_date,
+    upsert_daily_personal_risk_checkin,
+    upsert_daily_risk_assessment,
+)
 try:
-    from trade_review.priority import ensure_priority_schema, generate_daily_attention_markdown, get_daily_attention_board
+    from trade_review.emotion_cycle import ensure_emotion_cycle_schema, get_emotion_cycle_summary_for_premarket
 except Exception:
-    ensure_priority_schema = None
-    get_daily_attention_board = None
-    generate_daily_attention_markdown = None
+    ensure_emotion_cycle_schema = None
+    get_emotion_cycle_summary_for_premarket = None
+try:
+    from trade_review import source_rating as source_rating_service
+except Exception:
+    source_rating_service = None
 from trade_review.ui import get_connection, setup_page, fmt_pct, fmt_currency
 
 
@@ -59,6 +68,23 @@ def _text(value: Any) -> str:
     except (TypeError, ValueError):
         pass
     return str(value)
+
+
+def _date_ymd(value: Any) -> str:
+    if value is None:
+        return "-"
+    try:
+        parsed = pd.to_datetime(value)
+        if pd.isna(parsed):
+            return "-"
+        return parsed.date().isoformat()
+    except (TypeError, ValueError):
+        return str(value)[:10]
+
+
+def _compact_value(column: Any, label: str, value: Any) -> None:
+    column.caption(label)
+    column.markdown(f"**{value}**")
 
 
 def _num(value: Any, default: float = 0.0) -> float:
@@ -114,6 +140,19 @@ def _pct_to_ratio(value: Any) -> float | None:
 def _select_index(options: list[str], value: Any, default: int = 0) -> int:
     value = _text(value)
     return options.index(value) if value in options else default
+
+
+def _score_option_index(field: str, score: Any) -> int:
+    options = list(PERSONAL_SCORE_OPTIONS[field].keys())
+    score_value = _int_value(score, PERSONAL_SCORE_OPTIONS[field][options[0]])
+    for index, option in enumerate(options):
+        if PERSONAL_SCORE_OPTIONS[field][option] == score_value:
+            return index
+    return 0
+
+
+def _selected_score(field: str, option: str) -> int:
+    return int(PERSONAL_SCORE_OPTIONS[field][option])
 
 
 def _is_non_empty_row(row: dict[str, Any], keys: list[str]) -> bool:
@@ -267,21 +306,20 @@ def _action_save_df(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(records)
 
 
-def _priority_briefing_df(df: pd.DataFrame) -> pd.DataFrame:
+def _source_rating_attention_df(df: pd.DataFrame) -> pd.DataFrame:
     columns = [
         "source_name",
-        "current_tier",
-        "item_tier",
-        "item_title",
-        "summary",
-        "security_code",
-        "company_name",
-        "reliability_level",
-        "suggested_action",
-        "block_reason",
-        "filter_reason",
+        "platform",
+        "handle",
+        "global_tier",
+        "market_scope",
+        "trading_style",
+        "rating_tier",
+        "reference_rule",
+        "ignore_rule",
         "attention_policy",
         "mute",
+        "homepage_url",
     ]
     if df is None or df.empty:
         return pd.DataFrame(columns=columns)
@@ -289,68 +327,121 @@ def _priority_briefing_df(df: pd.DataFrame) -> pd.DataFrame:
     for column in columns:
         if column not in result:
             result[column] = None
-    return result[columns]
+    result = result[columns].copy()
+    if source_rating_service is not None:
+        if "global_tier" in result:
+            result["global_tier"] = result["global_tier"].map(source_rating_service.tier_name)
+        if "rating_tier" in result:
+            result["rating_tier"] = result["rating_tier"].map(source_rating_service.tier_name)
+    return result
+
+
+def _render_today_final_risk_card(con, account_id: str, plan_date: date) -> dict[str, Any]:
+    st.markdown("### 今日最终风控档位")
+    try:
+        ensure_risk_control_schema(con)
+        risk = get_risk_control_for_date(con, plan_date, account_id)
+    except Exception as exc:
+        st.info("暂无今日风控档位，请先到「04_风控后台」完成盘前风控评估。")
+        st.caption(str(exc))
+        return {}
+
+    if not risk:
+        st.info("暂无今日风控档位，请先到「04_风控后台」完成盘前风控评估。")
+        return {}
+
+    with st.container(border=True):
+        row1 = st.columns(4)
+        row1[0].metric("账户回撤档位", f"{_int_value(risk.get('drawdown_gear'), 0)}档")
+        row1[1].metric("市场状态档位", f"{_int_value(risk.get('market_gear'), 0)}档")
+        row1[2].metric("个人状态档位", f"{_int_value(risk.get('personal_gear'), 0)}档")
+        row1[3].metric("最终风控档位", risk.get("gear_label") or f"{_int_value(risk.get('final_gear'), 0)}档")
+
+        row2 = st.columns(3)
+        row2[0].metric("今日状态", risk.get("status") or "-")
+        row2[1].metric("仓位上限", fmt_pct(risk.get("max_position_limit")))
+        row2[2].metric("是否允许新开仓", "是" if risk.get("allow_new_position") else "否")
+
+        st.markdown(f"**禁止事项：** {_text(risk.get('banned_actions')) or '-'}")
+        st.markdown(f"**必须执行事项：** {_text(risk.get('required_actions')) or '-'}")
+
+        final_gear = _int_value(risk.get("final_gear"), 0)
+        if final_gear >= 3:
+            st.warning("今日处于高风控状态，请严格遵守仓位和模式限制。")
+        if final_gear == 4:
+            st.error("黑色风控：今天不是问我想不想交易，而是问我有没有资格交易。")
+    return risk
 
 
 setup_page("盘前计划")
 con = get_connection()
 ensure_pre_market_schema(con)
 
-st.title("盘前计划 MVP")
+st.title("盘前计划")
 st.caption("一人私募每日交易授权书：锁定后作为盘中交易纪律依据，后续用于判断计划内/计划外、风控违规和当日策略偏离。")
 
 plan_date = st.date_input("计划日期", value=date.today(), key="premarket_plan_date")
+if "premarket_account_id" not in st.session_state:
+    st.session_state["premarket_account_id"] = "默认账户"
+account_id = st.session_state["premarket_account_id"]
 
-st.markdown("### 今日信息优先级提醒")
-if ensure_priority_schema is None or get_daily_attention_board is None:
-    st.info("信息优先级系统尚未启用。")
-else:
-    try:
-        ensure_priority_schema(con)
-        priority_board = get_daily_attention_board(con, plan_date)
-        metric_cols = st.columns(3)
-        metric_cols[0].metric("今日必须关注数量", len(priority_board["focus"]))
-        metric_cols[1].metric("只核验不交易数量", len(priority_board["verify_only"]))
-        metric_cols[2].metric("今日过滤数量", len(priority_board["filter"]))
-
-        with st.expander("今日必须关注", expanded=True):
-            must_watch = _priority_briefing_df(priority_board["focus"]).head(12)
-            if must_watch.empty:
-                st.info("今日没有高优先级外部信息，盘前计划应以账户风险、市场状态和已有持仓为主。")
+with st.container(border=True):
+    st.markdown("### 情绪周期环境因子")
+    if ensure_emotion_cycle_schema is None or get_emotion_cycle_summary_for_premarket is None:
+        st.info("情绪周期模块尚未启用。")
+    else:
+        try:
+            ensure_emotion_cycle_schema(con)
+            summary = get_emotion_cycle_summary_for_premarket(con, plan_date, account_id)
+            if summary["source_date"] is None:
+                st.info("暂无情绪周期记录。盘前计划先按账户风险、市场状态和已有持仓判断。")
             else:
-                st.dataframe(must_watch, width="stretch", hide_index=True)
+                source_date_text = _date_ymd(summary["source_date"])
+                expected_source_date_text = _date_ymd(summary.get("expected_source_date"))
+                days_old = summary.get("days_old")
+                row1 = st.columns(6)
+                _compact_value(row1[0], "数据日期", source_date_text)
+                row1[1].metric("距计划日", "-" if days_old is None else f"{days_old} 天")
+                row1[2].metric("动能", "-" if summary["momentum_score"] is None else f"{float(summary['momentum_score']):.1f}")
+                row1[3].metric("势能", "-" if summary["potential_score"] is None else f"{float(summary['potential_score']):.1f}")
+                _compact_value(row1[4], "周期阶段", summary["cycle_stage"] or "-")
+                row1[5].metric("阶段分数", "-" if summary["cycle_stage_score"] is None else summary["cycle_stage_score"])
 
-        with st.expander("今日只核验不交易", expanded=True):
-            verify_only = _priority_briefing_df(priority_board["verify_only"]).head(12)
-            if verify_only.empty:
-                st.caption("暂无")
-            else:
-                st.warning("这些信息只能核验，不能作为直接买入依据。")
-                st.dataframe(verify_only, width="stretch", hide_index=True)
+                row2 = st.columns(6)
+                row2[0].metric("总龙头是否出现", "是" if summary["leader_exists"] else "否")
+                row2[1].metric("总龙头是否断板", "是" if summary["leader_broken"] else "否")
+                row2[2].metric("总龙头是否大面", "是" if summary["leader_big_loss"] else "否")
+                row2[3].metric("上证跌破5日线", "是" if summary["sh_below_ma5"] else "否")
+                row2[4].metric("创业板跌破5日线", "是" if summary["cyb_below_ma5"] else "否")
+                row2[5].metric("上证趋势方向", summary["sh_trend_direction"] or "-")
 
-        with st.expander("今日过滤 / 静音", expanded=False):
-            filtered = _priority_briefing_df(priority_board["filter"]).head(12)
-            if filtered.empty:
-                st.caption("暂无")
-            else:
-                st.warning("以下来源/信息今日默认过滤，盘中不要被其影响。")
-                st.dataframe(filtered, width="stretch", hide_index=True)
-
-        if generate_daily_attention_markdown is not None:
-            st.download_button(
-                "下载今日信息优先级提醒 Markdown",
-                data=generate_daily_attention_markdown(con, plan_date),
-                file_name=f"{plan_date.isoformat()}_daily_attention.md",
-                mime="text/markdown",
-            )
-        st.caption("信息优先级只做提醒和过滤，不会自动生成交易候选。详细维护请到「17_信息优先级」。")
-    except Exception as exc:
-        st.info("信息优先级系统尚未启用。")
-        st.caption(str(exc))
+                st.caption(
+                    f"情绪周期为收盘后统计；{plan_date.isoformat()} 盘前计划默认读取 "
+                    f"{expected_source_date_text} 或之前最近一条已录入数据。"
+                )
+                if days_old is not None and days_old > 3:
+                    st.warning(f"当前情绪周期数据距计划日 {days_old} 天，请确认是否需要到『09 情绪周期面板』更新。")
+                elif not summary.get("is_expected_source_date"):
+                    st.caption(f"未找到 {expected_source_date_text} 记录，已使用最近可用数据 {source_date_text}。")
+                momentum_negative = summary["momentum_score"] is not None and float(summary["momentum_score"]) < 0
+                potential_negative = summary["potential_score"] is not None and float(summary["potential_score"]) < 0
+                if momentum_negative and potential_negative:
+                    st.warning("动能和势能均为负，盘前计划应优先防守或只处理持仓。")
+                elif momentum_negative:
+                    st.warning("动能为负，短线追涨负反馈偏强，谨慎进攻。")
+                elif potential_negative:
+                    st.warning("势能为负，周期延续基础不足，优先防守。")
+                if summary["note"]:
+                    st.caption(f"备注：{summary['note']}")
+        except Exception as exc:
+            st.info("情绪周期模块尚未启用。")
+            st.caption(str(exc))
+    st.caption("情绪周期只作为盘前环境因子，不会自动生成交易候选。")
+    st.caption("动能 / 势能：正值代表进攻和赚钱效应，0 代表中性，负值代表退潮和周期衰减。")
 
 top_cols = st.columns([1, 1, 1, 1])
 with top_cols[0]:
-    account_id = st.text_input("账户", value="default")
+    account_id = st.text_input("账户", key="premarket_account_id")
 with top_cols[1]:
     st.metric("计划日期", plan_date.isoformat())
 with top_cols[2]:
@@ -358,6 +449,71 @@ with top_cols[2]:
 
 if reload_clicked:
     st.rerun()
+
+today_final_risk_control = _render_today_final_risk_card(con, account_id, plan_date)
+
+st.markdown("### 今日信息源关注 / 过滤提醒")
+if source_rating_service is None:
+    st.info("信息源评级系统尚未启用。")
+else:
+    try:
+        source_rating_service.ensure_source_rating_schema(con)
+        source_people = source_rating_service.list_information_sources(con, active_only=True, include_muted=True)
+        if source_people.empty:
+            source_board = {
+                "must_watch": pd.DataFrame(),
+                "optional": pd.DataFrame(),
+                "filter": pd.DataFrame(),
+            }
+        else:
+            tier_names = source_people["global_tier"].fillna("").map(source_rating_service.tier_name)
+            muted = source_people["mute"].fillna(False).astype(bool)
+            policies = source_people["attention_policy"].fillna("normal")
+            visibility = source_people["premarket_visibility"].fillna("matched_only")
+            filter_mask = muted | policies.isin(["filter", "mute"]) | tier_names.isin(["NPC", "拉完了"])
+            must_watch_mask = ~filter_mask & tier_names.isin(["夯爆了", "顶级"]) & visibility.ne("hidden")
+            optional_mask = ~filter_mask & ~must_watch_mask
+            source_board = {
+                "must_watch": source_people[must_watch_mask].copy(),
+                "optional": source_people[optional_mask].copy(),
+                "filter": source_people[filter_mask].copy(),
+            }
+        metric_cols = st.columns(3)
+        metric_cols[0].metric("今日必须关注", len(source_board["must_watch"]))
+        metric_cols[1].metric("今日可看但需筛选", len(source_board["optional"]))
+        metric_cols[2].metric("今日过滤 / 静音", len(source_board["filter"]))
+
+        has_rating_data = any(not source_board[key].empty for key in ["must_watch", "optional", "filter"])
+        if not has_rating_data:
+            st.info("暂无信息源评级，请先到「10信息与人物评级」维护高手评级库。")
+
+        with st.expander("今日必须关注", expanded=True):
+            focus_people = _source_rating_attention_df(source_board["must_watch"]).head(12)
+            if focus_people.empty:
+                st.info("今日暂无必须重点关注的信息源。")
+            else:
+                st.dataframe(focus_people, width="stretch", hide_index=True)
+
+        with st.expander("今日可看但需筛选", expanded=True):
+            reference_people = _source_rating_attention_df(source_board["optional"]).head(12)
+            if reference_people.empty:
+                st.caption("暂无")
+            else:
+                st.warning("这些信息源只可参考或核验，不能直接作为买入依据。")
+                st.dataframe(reference_people, width="stretch", hide_index=True)
+
+        with st.expander("今日过滤 / 静音", expanded=False):
+            filtered_people = _source_rating_attention_df(source_board["filter"]).head(12)
+            if filtered_people.empty:
+                st.caption("暂无")
+            else:
+                st.warning("以下信息源今日默认过滤，盘中不要被其影响。")
+                st.dataframe(filtered_people, width="stretch", hide_index=True)
+
+        st.caption("信息源评级只做关注和过滤提醒，不会自动生成交易候选。详细维护请到「10信息与人物评级」。")
+    except Exception as exc:
+        st.info("信息源评级系统尚未启用。")
+        st.caption(str(exc))
 
 plan = load_plan_by_date(con, plan_date, account_id)
 plan_id = plan.get("plan_id") if plan else None
@@ -370,8 +526,9 @@ with top_cols[3]:
 nav = get_latest_nav_snapshot(con, account_id)
 has_nav_snapshot = nav.get("nav_date") is not None
 holdings = get_latest_holdings(con, account_id)
-checkin = load_personal_state_checkin(con, plan_id=plan_id) if plan_id else {}
 risk_control = load_daily_risk_control(con, plan_id=plan_id) if plan_id else {}
+risk_assessment = today_final_risk_control or {}
+personal_risk_checkin = get_daily_personal_risk_checkin(con, plan_date, account_id) or {}
 candidates = load_pre_trade_candidates(con, plan_id=plan_id) if plan_id else pd.DataFrame()
 position_actions = load_position_action_plans(con, plan_id=plan_id) if plan_id else pd.DataFrame()
 allowed_strategies = _text((plan or {}).get("allowed_strategies"))
@@ -409,20 +566,87 @@ with tabs[0]:
             disabled=locked,
         )
     with col2:
-        market_score = st.slider("市场评分", 0, 100, _int_value(plan.get("market_score") if plan else 50, 50), disabled=locked)
+        market_gear_choice = st.selectbox(
+            "市场状态档位",
+            list(MARKET_GEAR_LABELS.keys()),
+            index=max(0, min(_int_value(risk_assessment.get("market_gear"), 0), 4)),
+            format_func=lambda value: MARKET_GEAR_LABELS.get(value, str(value)),
+            disabled=locked,
+        )
+        market_score = max(0, 100 - market_gear_choice * 25)
+        st.caption("情绪周期阶段属于盘前环境判断的重要参考因子。")
 
-    personal_state_score_for_auth = _int_value(checkin.get("personal_state_score") or (plan or {}).get("personal_state_score"), 60)
-    risk_level = infer_risk_level(market_score)
-    recommendation = recommend_go_no_go(market_score, personal_state_score_for_auth, nav["current_drawdown"])
+    st.markdown("#### 市场风险一票否决")
+    veto_cols = st.columns(3)
+    extreme_selloff = veto_cols[0].checkbox(
+        "极端杀跌",
+        value=bool(risk_assessment.get("extreme_selloff") or False),
+        disabled=locked,
+        key=f"extreme_selloff_{account_id}_{plan_date}",
+    )
+    liquidity_crisis = veto_cols[1].checkbox(
+        "流动性危机",
+        value=bool(risk_assessment.get("liquidity_crisis") or False),
+        disabled=locked,
+        key=f"liquidity_crisis_{account_id}_{plan_date}",
+    )
+    major_range_break_warning = veto_cols[2].checkbox(
+        "大中枢破位预兆初期",
+        value=bool(risk_assessment.get("major_range_break_warning") or risk_assessment.get("major_structure_break_warning") or False),
+        disabled=locked,
+        key=f"major_range_break_warning_{account_id}_{plan_date}",
+    )
+
+    personal_risk_score_for_auth = _num(personal_risk_checkin.get("personal_risk_score"), 0.0)
+    personal_gear_for_auth = personal_risk_checkin.get("personal_gear")
+    recommendation = calculate_final_risk_gear(
+        {
+            "market_score": market_score,
+            "market_gear": market_gear_choice,
+            "personal_risk_score": personal_risk_score_for_auth,
+            "personal_gear": personal_gear_for_auth,
+            "veto_min_gear": personal_risk_checkin.get("veto_min_gear"),
+            "current_drawdown": nav["current_drawdown"],
+            "extreme_selloff": extreme_selloff,
+            "liquidity_crisis": liquidity_crisis,
+            "major_range_break_warning": major_range_break_warning,
+        }
+    )
+    risk_level = recommendation["risk_level"]
     go_no_go = recommendation["go_no_go"]
     recommended_pct = _ratio_to_pct(recommendation["recommended_max_position_ratio"])
     target_position_pct = _ratio_to_pct((plan or {}).get("target_position_ratio"), recommended_pct)
 
-    suggestion_cols = st.columns(3)
-    suggestion_cols[0].metric("自动风险等级", risk_level)
-    suggestion_cols[1].metric("自动交易权限", go_no_go)
-    suggestion_cols[2].metric("建议最大仓位", "-" if recommended_pct is None else f"{recommended_pct:.1f}%")
-    st.info(recommendation["reason"])
+    suggestion_cols = st.columns(4)
+    suggestion_cols[0].metric("最终风控档位", recommendation["gear_label"])
+    suggestion_cols[1].metric("回撤/市场/个人", f"{recommendation['drawdown_gear']}/{recommendation['market_gear']}/{recommendation['personal_gear']}")
+    suggestion_cols[2].metric("自动交易权限", go_no_go)
+    suggestion_cols[3].metric("建议最大仓位", "-" if recommended_pct is None else f"{recommended_pct:.1f}%")
+    action_cols = st.columns(3)
+    action_cols[0].metric("风控状态", recommendation["status"])
+    action_cols[1].metric("允许新开仓", "是" if recommendation["allow_new_position"] else "否")
+    action_cols[2].metric("最大仓位上限", fmt_pct(recommendation["max_position_limit"]))
+    st.caption(f"禁止动作：{recommendation['banned_actions']}")
+    st.caption(f"必做动作：{recommendation['required_actions']}")
+    if recommendation.get("fixed_reminder"):
+        st.error(recommendation["fixed_reminder"])
+    if recommendation["market_veto_triggered"]:
+        st.error(
+            "市场一票否决已触发："
+            f"{recommendation.get('market_veto_reasons') or '极端杀跌 / 流动性危机 / 大中枢破位预兆初期'}。"
+            "今日进入黑色风控，禁止新开仓，只允许处理已有风险。"
+        )
+    else:
+        st.info(recommendation["reason"])
+    personal_veto_reasons = _text(
+        recommendation.get("personal_veto_reasons")
+        or risk_assessment.get("personal_veto_reasons")
+        or risk_assessment.get("veto_reasons")
+    )
+    if personal_veto_reasons:
+        st.warning("个人状态一票否决已触发：")
+        for reason in personal_veto_reasons.split("；"):
+            st.write(f"- {reason}")
 
     final_plan_summary = st.text_area(
         "今日一句话计划",
@@ -593,47 +817,137 @@ with tabs[2]:
     force_cash_condition = st.text_area("强制空仓条件", value=_text(risk_control.get("force_cash_condition")), height=80, disabled=locked)
 
 with tabs[3]:
-    st.subheader("个人状态评估")
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        sleep_hours = st.number_input("睡眠小时", min_value=0.0, max_value=12.0, value=_num(checkin.get("sleep_hours"), 7.0), step=0.5, disabled=locked)
-        energy_score = st.slider("精力", 0, 100, _int_value(checkin.get("energy_score"), 60), disabled=locked)
-        focus_score = st.slider("专注", 0, 100, _int_value(checkin.get("focus_score"), 60), disabled=locked)
-    with col2:
-        emotional_stability_score = st.slider("情绪稳定", 0, 100, _int_value(checkin.get("emotional_stability_score"), 60), disabled=locked)
-        anxiety_score = st.slider("焦虑", 0, 100, _int_value(checkin.get("anxiety_score"), 30), disabled=locked)
-        impulsiveness_score = st.slider("冲动", 0, 100, _int_value(checkin.get("impulsiveness_score"), 30), disabled=locked)
-    with col3:
-        fomo_score = st.slider("FOMO", 0, 100, _int_value(checkin.get("fomo_score"), 30), disabled=locked)
-        revenge_trading_risk_score = st.slider("复仇交易风险", 0, 100, _int_value(checkin.get("revenge_trading_risk_score"), 20), disabled=locked)
-        time_available_score = st.slider("可用时间", 0, 100, _int_value(checkin.get("time_available_score"), 70), disabled=locked)
+    st.subheader("盘前个人风险自测")
+    st.caption("本页与「04_风控后台」共用 daily_personal_risk_checkins，不再维护旧的个人状态分表单。")
+
+    col_sleep, col_note = st.columns([1, 2])
+    with col_sleep:
+        sleep_hours = st.number_input(
+            "睡眠小时",
+            min_value=0.0,
+            max_value=14.0,
+            value=_num(personal_risk_checkin.get("sleep_hours"), 7.0),
+            step=0.5,
+            disabled=locked,
+        )
+    with col_note:
+        personal_note = st.text_area(
+            "备注",
+            value=_text(personal_risk_checkin.get("notes")),
+            height=80,
+            disabled=locked,
+            key=f"personal_note_{account_id}_{plan_date}",
+        )
+
+    score_cols_1 = st.columns(3)
+    energy_option = score_cols_1[0].selectbox(
+        "身体能量",
+        list(PERSONAL_SCORE_OPTIONS["energy_score"].keys()),
+        index=_score_option_index("energy_score", personal_risk_checkin.get("energy_score")),
+        disabled=locked,
+    )
+    emotion_option = score_cols_1[1].selectbox(
+        "情绪稳定",
+        list(PERSONAL_SCORE_OPTIONS["emotion_score"].keys()),
+        index=_score_option_index("emotion_score", personal_risk_checkin.get("emotion_score")),
+        disabled=locked,
+    )
+    event_option = score_cols_1[2].selectbox(
+        "重大情绪事件",
+        list(PERSONAL_SCORE_OPTIONS["event_score"].keys()),
+        index=_score_option_index("event_score", personal_risk_checkin.get("event_score")),
+        disabled=locked,
+    )
+
+    score_cols_2 = st.columns(3)
+    fomo_option = score_cols_2[0].selectbox(
+        "FOMO / 报复交易",
+        list(PERSONAL_SCORE_OPTIONS["fomo_score"].keys()),
+        index=_score_option_index("fomo_score", personal_risk_checkin.get("fomo_score")),
+        disabled=locked,
+    )
+    money_option = score_cols_2[1].selectbox(
+        "资金压力",
+        list(PERSONAL_SCORE_OPTIONS["money_pressure_score"].keys()),
+        index=_score_option_index("money_pressure_score", personal_risk_checkin.get("money_pressure_score")),
+        disabled=locked,
+    )
+    plan_option = score_cols_2[2].selectbox(
+        "盘前计划清晰度",
+        list(PERSONAL_SCORE_OPTIONS["plan_clarity_score"].keys()),
+        index=_score_option_index("plan_clarity_score", personal_risk_checkin.get("plan_clarity_score")),
+        disabled=locked,
+    )
+
+    score_cols_3 = st.columns(3)
+    noise_option = score_cols_3[0].selectbox(
+        "噪音暴露",
+        list(PERSONAL_SCORE_OPTIONS["noise_score"].keys()),
+        index=_score_option_index("noise_score", personal_risk_checkin.get("noise_score")),
+        disabled=locked,
+    )
+    discipline_option = score_cols_3[1].selectbox(
+        "昨日纪律",
+        list(PERSONAL_SCORE_OPTIONS["discipline_score"].keys()),
+        index=_score_option_index("discipline_score", personal_risk_checkin.get("discipline_score")),
+        disabled=locked,
+    )
+    no_trade_option = score_cols_3[2].selectbox(
+        "是否能接受今天空仓",
+        list(PERSONAL_SCORE_OPTIONS["no_trade_acceptance_score"].keys()),
+        index=_score_option_index("no_trade_acceptance_score", personal_risk_checkin.get("no_trade_acceptance_score")),
+        disabled=locked,
+    )
+
+    st.markdown("#### 一票否决")
+    veto_cols_1 = st.columns(3)
+    veto_prev_loss_5 = veto_cols_1[0].checkbox("前一日单日亏损超过 -5%", value=bool(personal_risk_checkin.get("veto_prev_loss_5") or False), disabled=locked)
+    veto_prev_loss_8 = veto_cols_1[1].checkbox("前一日单日亏损超过 -8%", value=bool(personal_risk_checkin.get("veto_prev_loss_8") or False), disabled=locked)
+    veto_two_days_off_plan = veto_cols_1[2].checkbox("连续2天模式外交易", value=bool(personal_risk_checkin.get("veto_two_days_off_plan") or False), disabled=locked)
+    veto_cols_2 = st.columns(3)
+    veto_major_event_recent = veto_cols_2[0].checkbox("重大情绪事件后3-5个交易日", value=bool(personal_risk_checkin.get("veto_major_event_recent") or False), disabled=locked)
+    veto_revenge_trading = veto_cols_2[1].checkbox("明显想赚回来", value=bool(personal_risk_checkin.get("veto_revenge_trading") or False), disabled=locked)
+    veto_uncontrollable_urge = veto_cols_2[2].checkbox("承认控制不住想交易", value=bool(personal_risk_checkin.get("veto_uncontrollable_urge") or False), disabled=locked)
 
     personal_data = {
+        "account_id": account_id,
+        "checkin_date": plan_date,
         "sleep_hours": sleep_hours,
-        "energy_score": energy_score,
-        "focus_score": focus_score,
-        "emotional_stability_score": emotional_stability_score,
-        "anxiety_score": anxiety_score,
-        "impulsiveness_score": impulsiveness_score,
-        "fomo_score": fomo_score,
-        "revenge_trading_risk_score": revenge_trading_risk_score,
-        "time_available_score": time_available_score,
+        "energy_score": _selected_score("energy_score", energy_option),
+        "emotion_score": _selected_score("emotion_score", emotion_option),
+        "event_score": _selected_score("event_score", event_option),
+        "fomo_score": _selected_score("fomo_score", fomo_option),
+        "money_pressure_score": _selected_score("money_pressure_score", money_option),
+        "plan_clarity_score": _selected_score("plan_clarity_score", plan_option),
+        "noise_score": _selected_score("noise_score", noise_option),
+        "discipline_score": _selected_score("discipline_score", discipline_option),
+        "no_trade_acceptance_score": _selected_score("no_trade_acceptance_score", no_trade_option),
+        "veto_prev_loss_5": veto_prev_loss_5,
+        "veto_prev_loss_8": veto_prev_loss_8,
+        "veto_two_days_off_plan": veto_two_days_off_plan,
+        "veto_major_event_recent": veto_major_event_recent,
+        "veto_revenge_trading": veto_revenge_trading,
+        "veto_uncontrollable_urge": veto_uncontrollable_urge,
+        "notes": personal_note,
     }
-    personal_result = compute_personal_state_score(personal_data)
-    metric_cols = st.columns(3)
-    metric_cols[0].metric("个人状态评分", personal_result["score"])
-    metric_cols[1].metric("状态等级", personal_result["level"])
-    metric_cols[2].metric("个人交易权限", personal_result["trading_permission"])
-    if personal_result["score"] < 40:
-        st.warning("个人状态较差，建议禁止开新仓或只处理持仓。")
-    note = st.text_area(
-        "备注",
-        value=_text(checkin.get("note")),
-        height=90,
-        disabled=locked,
-        key=f"personal_note_{account_id}_{plan_date}",
-    )
-    personal_note = note
+    personal_result = calculate_personal_risk_score(personal_data)
+    metric_cols = st.columns(4)
+    metric_cols[0].metric("个人风险分", f"{personal_result['personal_risk_score']:.0f}")
+    metric_cols[1].metric("个人风控档位", f"{personal_result['personal_gear']}档")
+    metric_cols[2].metric("状态分", personal_result["personal_state_score"])
+    metric_cols[3].metric("一票否决最低档", f"{personal_result['veto_min_gear']}档")
+    personal_veto_text = _text(personal_result.get("veto_reasons"))
+    if personal_veto_text:
+        st.warning("个人状态一票否决已触发：")
+        for reason in personal_veto_text.split("；"):
+            if reason.strip():
+                st.write(f"- {reason.strip()}")
+    else:
+        st.success("未触发个人状态一票否决。")
+    if not locked and st.button("保存盘前个人风险自测", type="primary"):
+        checkin_id = upsert_daily_personal_risk_checkin(con, personal_data)
+        st.success(f"已保存盘前个人风险自测：{checkin_id}")
+        st.rerun()
 
 with tabs[4]:
     st.subheader("当前持仓处理计划")
@@ -688,7 +1002,19 @@ with tabs[5]:
             st.warning("未验证传闻不应作为直接交易依据。")
 
 
-recommendation_for_current_inputs = recommend_go_no_go(market_score, personal_result["score"], nav["current_drawdown"])
+recommendation_for_current_inputs = calculate_final_risk_gear(
+    {
+        "market_score": market_score,
+        "market_gear": market_gear_choice,
+        "personal_risk_score": personal_result["personal_risk_score"],
+        "personal_gear": personal_result["personal_gear"],
+        "veto_min_gear": personal_result["veto_min_gear"],
+        "current_drawdown": nav["current_drawdown"],
+        "extreme_selloff": extreme_selloff,
+        "liquidity_crisis": liquidity_crisis,
+        "major_range_break_warning": major_range_break_warning,
+    }
+)
 recommended_max_position_pct_for_current_inputs = _ratio_to_pct(recommendation_for_current_inputs["recommended_max_position_ratio"], 0.0)
 if (
     not locked
@@ -701,26 +1027,42 @@ if (
 
 
 def _save_current_draft() -> str:
-    recommendation_for_save = recommend_go_no_go(market_score, personal_result["score"], nav["current_drawdown"])
+    recommendation_for_save = calculate_final_risk_gear(
+        {
+            "market_score": market_score,
+            "market_gear": market_gear_choice,
+            "personal_risk_score": personal_result["personal_risk_score"],
+            "personal_gear": personal_result["personal_gear"],
+            "veto_min_gear": personal_result["veto_min_gear"],
+            "current_drawdown": nav["current_drawdown"],
+            "extreme_selloff": extreme_selloff,
+            "liquidity_crisis": liquidity_crisis,
+            "major_range_break_warning": major_range_break_warning,
+        }
+    )
     max_position_ratio_for_save = _pct_to_ratio(max_position_pct)
     if max_position_ratio_for_save is not None and max_position_ratio_for_save > recommendation_for_save["recommended_max_position_ratio"]:
         st.warning(
-            f"今日最大总仓位高于系统建议值 {_ratio_to_pct(recommendation_for_save['recommended_max_position_ratio'], 0.0):.1f}%。MVP 阶段仅提示，不强制拦截。"
+            f"今日最大总仓位高于最终风控档位上限 {_ratio_to_pct(recommendation_for_save['recommended_max_position_ratio'], 0.0):.1f}%，保存时已按风控上限封顶。"
         )
+        max_position_ratio_for_save = recommendation_for_save["recommended_max_position_ratio"]
+    target_position_ratio_for_save = _pct_to_ratio(target_position_pct)
+    if target_position_ratio_for_save is not None and target_position_ratio_for_save > recommendation_for_save["recommended_max_position_ratio"]:
+        target_position_ratio_for_save = recommendation_for_save["recommended_max_position_ratio"]
     plan_data = {
         "account_id": account_id,
         "plan_date": plan_date,
         "status": "draft",
         "market_state": market_state,
         "market_score": market_score,
-        "risk_level": risk_level,
+        "risk_level": recommendation_for_save["risk_level"],
         "index_environment": index_environment,
         "current_direction": current_direction,
         "main_themes": main_themes,
         "key_risks": key_risks,
         "key_opportunities": key_opportunities,
         "current_position_ratio": _pct_to_ratio(current_position_pct),
-        "target_position_ratio": _pct_to_ratio(target_position_pct),
+        "target_position_ratio": target_position_ratio_for_save,
         "max_position_ratio": max_position_ratio_for_save,
         "max_single_stock_ratio": _pct_to_ratio(max_single_stock_pct),
         "max_theme_ratio": _pct_to_ratio(max_theme_pct),
@@ -729,9 +1071,9 @@ def _save_current_draft() -> str:
         "allowed_strategies": allowed_strategies,
         "banned_strategies": banned_strategies,
         "no_trade_rules": no_trade_rules,
-        "personal_state_score": personal_result["score"],
-        "personal_state_level": personal_result["level"],
-        "trading_permission": personal_result["trading_permission"],
+        "personal_state_score": personal_result["personal_state_score"],
+        "personal_state_level": f"{personal_result['personal_gear']}档风险",
+        "trading_permission": recommendation_for_save["trading_permission"],
         "go_no_go": recommendation_for_save["go_no_go"],
         "final_plan_summary": final_plan_summary,
         "human_note": human_note,
@@ -739,7 +1081,7 @@ def _save_current_draft() -> str:
     try:
         con.execute("BEGIN TRANSACTION")
         saved_plan_id = create_or_update_plan(con, plan_data)
-        save_personal_checkin(con, saved_plan_id, {**personal_data, "note": personal_note})
+        upsert_daily_personal_risk_checkin(con, personal_data)
         save_risk_controls(
             con,
             saved_plan_id,
@@ -757,6 +1099,23 @@ def _save_current_draft() -> str:
                 "stop_trading_condition": stop_trading_condition,
                 "reduce_position_condition": reduce_position_condition,
                 "force_cash_condition": force_cash_condition,
+            },
+        )
+        upsert_daily_risk_assessment(
+            con,
+            {
+                "account_id": account_id,
+                "assessment_date": plan_date,
+                "current_drawdown": nav["current_drawdown"],
+                "market_score": market_score,
+                "market_gear": market_gear_choice,
+                "personal_risk_score": personal_result["personal_risk_score"],
+                "personal_gear": personal_result["personal_gear"],
+                "veto_min_gear": personal_result["veto_min_gear"],
+                "extreme_selloff": extreme_selloff,
+                "liquidity_crisis": liquidity_crisis,
+                "major_range_break_warning": major_range_break_warning,
+                "human_note": key_risks,
             },
         )
         save_position_actions(con, saved_plan_id, _action_save_df(edited_actions))

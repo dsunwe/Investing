@@ -5,6 +5,8 @@ __pycache__/
 .pytest_cache/
 .venv/
 .agents/
+.codex/
+logs/
 editing.txt
 
 .env

@@ -1,14 +1,23 @@
 $ErrorActionPreference = "Stop"
 
-$RootDir = Split-Path -Parent $PSScriptRoot
-Set-Location $RootDir
+Set-Location (Resolve-Path (Join-Path $PSScriptRoot ".."))
 
-if (-not (Test-Path ".venv")) {
-    py -3 -m venv .venv
+$VenvPath = Join-Path $PWD ".venv"
+$ActivateScript = Join-Path $PWD ".venv\Scripts\Activate.ps1"
+$RequirementsPath = Join-Path $PWD "requirements.txt"
+
+if (-not (Test-Path $VenvPath)) {
+    if (Get-Command py -ErrorAction SilentlyContinue) {
+        py -3 -m venv $VenvPath
+    } else {
+        python -m venv $VenvPath
+    }
 }
 
-& ".\.venv\Scripts\python.exe" -m pip install --upgrade pip
-& ".\.venv\Scripts\python.exe" -m pip install -r requirements.txt
+& $ActivateScript
+
+python -m pip install --upgrade pip
+python -m pip install -r $RequirementsPath
 
 New-Item -ItemType Directory -Force -Path "data\db", "data\backups", "data\research", "exports" | Out-Null
 

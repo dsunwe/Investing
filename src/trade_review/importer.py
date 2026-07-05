@@ -31,18 +31,59 @@ class ImportResult:
 
 def read_tabular_file(file_obj: Any, filename: str) -> pd.DataFrame:
     suffix = filename.lower().split(".")[-1]
-    if suffix in {"xlsx", "xls"}:
-        return pd.read_excel(file_obj)
     raw = file_obj.read() if hasattr(file_obj, "read") else file_obj
     if isinstance(raw, str):
         raw = raw.encode("utf-8")
+    if not raw:
+        return pd.DataFrame()
+    if suffix in {"xlsx", "xls"}:
+        return _read_excel_like_bytes(raw)
+    return _read_delimited_bytes(raw)
+
+
+def _read_excel_like_bytes(raw: bytes) -> pd.DataFrame:
+    head = raw[:4096].lstrip()
+    lower_head = head.lower()
+    if raw.startswith(b"PK\x03\x04"):
+        return pd.read_excel(io.BytesIO(raw), engine="openpyxl", dtype=str)
+    if raw.startswith(b"\xD0\xCF\x11\xE0"):
+        try:
+            return pd.read_excel(io.BytesIO(raw), engine="xlrd", dtype=str)
+        except ImportError as exc:
+            raise ValueError("这是旧版 .xls 二进制文件，需要先安装 xlrd：python -m pip install xlrd") from exc
+    if lower_head.startswith(b"<") or b"<table" in lower_head[:2048]:
+        last_error: Exception | None = None
+        for encoding in ["utf-8-sig", "gbk", "gb18030"]:
+            try:
+                tables = pd.read_html(io.StringIO(raw.decode(encoding, errors="ignore")))
+                for table in tables:
+                    if not table.empty:
+                        return table
+            except Exception as exc:
+                last_error = exc
+        raise ValueError(f"无法读取 HTML 表格文件: {last_error}")
+    return _read_delimited_bytes(raw)
+
+
+def _read_delimited_bytes(raw: bytes) -> pd.DataFrame:
     last_error: Exception | None = None
     for encoding in ["utf-8-sig", "gbk", "gb18030"]:
-        try:
-            return pd.read_csv(io.BytesIO(raw), encoding=encoding)
-        except Exception as exc:
-            last_error = exc
-    raise ValueError(f"无法读取 CSV 文件: {last_error}")
+        for sep in ["\t", ",", ";", r"\s{2,}"]:
+            try:
+                df = pd.read_csv(
+                    io.BytesIO(raw),
+                    encoding=encoding,
+                    sep=sep,
+                    engine="python",
+                    dtype=str,
+                    keep_default_na=False,
+                )
+                if len(df.columns) > 1:
+                    return df
+                last_error = ValueError("只识别到一列")
+            except Exception as exc:
+                last_error = exc
+    raise ValueError(f"无法读取表格文件，请确认是 Excel、CSV、制表符文本或 HTML 表格: {last_error}")
 
 
 def read_clipboard_text(text: str) -> pd.DataFrame:
@@ -50,12 +91,12 @@ def read_clipboard_text(text: str) -> pd.DataFrame:
         return pd.DataFrame()
     for sep in ["\t", ",", r"\s{2,}"]:
         try:
-            df = pd.read_csv(io.StringIO(text), sep=sep, engine="python")
+            df = pd.read_csv(io.StringIO(text), sep=sep, engine="python", dtype=str, keep_default_na=False)
             if len(df.columns) > 1:
                 return df
         except Exception:
             continue
-    return pd.read_csv(io.StringIO(text), sep=None, engine="python")
+    return pd.read_csv(io.StringIO(text), sep=None, engine="python", dtype=str, keep_default_na=False)
 
 
 def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
